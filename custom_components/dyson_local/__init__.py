@@ -15,13 +15,17 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .cloud.const import CONF_AUTH, CONF_REGION, DATA_ACCOUNT, DATA_DEVICES
+from .connection import DiscoveredConnection, ReconnectRefresh
+from .discovery import UpdatingDysonDiscovery
 from .const import (
     CONF_CREDENTIAL,
     CONF_DEVICE_TYPE,
     CONF_SERIAL,
+    DATA_CONNECTIONS,
     DATA_COORDINATORS,
     DATA_DEVICES,
     DATA_DISCOVERY,
+    DATA_RECONNECT_REFRESH,
     DOMAIN,
 )
 from libdyson import (
@@ -35,7 +39,6 @@ from libdyson import (
     get_device,
 )
 from libdyson.cloud import DysonAccount, DysonAccountCN
-from libdyson.discovery import DysonDiscovery
 from libdyson.dyson_device import DysonDevice
 from libdyson.exceptions import (
     DysonException,
@@ -57,6 +60,8 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         DATA_DEVICES: {},
         DATA_COORDINATORS: {},
         DATA_DISCOVERY: None,
+        DATA_CONNECTIONS: {},
+        DATA_RECONNECT_REFRESH: {},
         "discovery_count": 0,  # Track how many entries use discovery
         "device_ips": {},  # Cache of device serial -> IP mappings
     }
@@ -154,12 +159,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator = None
         _LOGGER.debug("No coordinator needed for vacuum device %s", device.serial)
 
+    connection = None
+
+    async def refresh_after_reconnect():
+        try:
+            await hass.async_add_executor_job(device.request_current_status)
+            if coordinator is not None:
+                await hass.async_add_executor_job(device.request_environmental_data)
+        except DysonException as err:
+            _LOGGER.warning(
+                "Failed to refresh reconnected device %s: %s", device.serial, err
+            )
+
     def setup_entry(host: str, is_discovery: bool = True) -> bool:
         _LOGGER.debug("setup_entry called for device %s at %s (discovery: %s)", device.serial, host, is_discovery)
+        already_set_up = is_discovery and entry.entry_id in hass.data[DOMAIN][DATA_DEVICES]
         
         # Check if device is already connected and disconnect if necessary
         try:
-            if hasattr(device, 'is_connected') and device.is_connected:
+            if already_set_up or (hasattr(device, 'is_connected') and device.is_connected):
                 _LOGGER.debug("Device %s already connected, disconnecting first", device.serial)
                 device.disconnect()
         except Exception as e:
@@ -187,6 +205,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return False
             _LOGGER.error("Failed to connect to device %s at %s during setup: %s", device.serial, host, str(e))
             raise ConfigEntryNotReady from e
+
+        if is_discovery and connection is not None and connection.stopping:
+            if not already_set_up:
+                device.disconnect()
+            return True
+
+        if already_set_up:
+            return True
         
         # Store device and coordinator data
         hass.data[DOMAIN][DATA_DEVICES][entry.entry_id] = device
@@ -213,6 +239,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not is_discovery:
                 raise ConfigEntryNotReady from e
             return False
+
+        hass.data[DOMAIN][DATA_RECONNECT_REFRESH][entry.entry_id] = ReconnectRefresh(
+            hass.loop, device, refresh_after_reconnect
+        )
         
         _LOGGER.debug("setup_entry completed successfully for device %s", device.serial)
         return True
@@ -228,9 +258,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ConfigEntryNotReady
     else:
         _LOGGER.debug("Setting up device %s with discovery", device.serial)
+
+        async def connect_discovered(host):
+            return await hass.async_add_executor_job(setup_entry, host)
+
+        connection = DiscoveredConnection(hass.loop, connect_discovered)
+        hass.data[DOMAIN][DATA_CONNECTIONS][entry.entry_id] = connection
         discovery = hass.data[DOMAIN][DATA_DISCOVERY]
         if discovery is None:
-            discovery = DysonDiscovery()
+            discovery = UpdatingDysonDiscovery()
             hass.data[DOMAIN][DATA_DISCOVERY] = discovery
             _LOGGER.debug("Starting dyson discovery")
             discovery.start_discovery(await async_get_instance(hass))
@@ -259,7 +295,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.debug("Discovery count is now: %d", hass.data[DOMAIN]["discovery_count"])
 
         # Register device with discovery service with enhanced handling
-        await _async_register_device_with_discovery(hass, discovery, device, setup_entry, entry)
+        await _async_register_device_with_discovery(hass, discovery, device, connection)
         _LOGGER.debug("Device %s registration with discovery completed", device.serial)
 
     _LOGGER.debug("Successfully completed setup for entry: %s", entry.entry_id)
@@ -291,6 +327,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if unload_ok and entry.entry_id in hass.data[DOMAIN]:
             hass.data[DOMAIN].pop(entry.entry_id)
         return unload_ok
+
+    connection = hass.data[DOMAIN][DATA_CONNECTIONS].pop(entry.entry_id, None)
+    if connection is not None:
+        await connection.close()
+        discovery = hass.data[DOMAIN][DATA_DISCOVERY]
+        if discovery is not None:
+            with discovery._lock:
+                if discovery._registered.get(entry.data[CONF_SERIAL]) == connection.discovered:
+                    discovery._registered.pop(entry.data[CONF_SERIAL])
     
     # Ensure sub-dictionaries exist for device entries
     if DATA_DEVICES not in hass.data[DOMAIN]:
@@ -303,8 +348,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Check if the entry exists in our data
     if entry.entry_id not in hass.data[DOMAIN][DATA_DEVICES]:
         _LOGGER.debug("Entry %s not found in devices data during unload - this is normal during reload operations", entry.entry_id)
-        # For missing entries, just return True since there's nothing to unload
-        # Don't try to unload platforms as they may not have been properly loaded
+        if connection is not None:
+            hass.data[DOMAIN]["discovery_count"] = max(
+                0, hass.data[DOMAIN]["discovery_count"] - 1
+            )
+            if hass.data[DOMAIN]["discovery_count"] == 0 and discovery is not None:
+                await hass.async_add_executor_job(discovery.stop_discovery)
+                hass.data[DOMAIN][DATA_DISCOVERY] = None
         return True
     
     device: DysonDevice = hass.data[DOMAIN][DATA_DEVICES][entry.entry_id]
@@ -408,6 +458,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     
     # Remove from data dictionaries
     hass.data[DOMAIN][DATA_DEVICES].pop(entry.entry_id, None)
+
+    reconnect_refresh = hass.data[DOMAIN][DATA_RECONNECT_REFRESH].pop(
+        entry.entry_id, None
+    )
+    if reconnect_refresh is not None:
+        await reconnect_refresh.close()
     
     # Disconnect device
     try:
@@ -496,8 +552,17 @@ class DysonEntity(Entity):
             _LOGGER.debug("Error removing message listener for %s: %s", self.unique_id, e)
 
     def _on_message(self, message_type: MessageType) -> None:
-        if self._MESSAGE_TYPE is None or message_type == self._MESSAGE_TYPE:
+        if (
+            self._MESSAGE_TYPE is None
+            or message_type == self._MESSAGE_TYPE
+            or message_type == MessageType.STATE
+        ):
             self.schedule_update_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Return whether the device is connected."""
+        return self._device.is_connected
 
     @property
     def should_poll(self) -> bool:
@@ -539,66 +604,16 @@ class DysonEntity(Entity):
         }
 
 async def _async_register_device_with_discovery(
-    hass: HomeAssistant, discovery: DysonDiscovery, device: DysonDevice, setup_entry, entry: ConfigEntry
+    hass: HomeAssistant, discovery: UpdatingDysonDiscovery, device: DysonDevice,
+    connection: DiscoveredConnection,
 ) -> None:
-    """Register device with discovery service with enhanced handling."""
-    _LOGGER.debug("Registering device %s with discovery service", device.serial)
-    
-    # Check what devices are currently discovered
-    with discovery._lock:
-        discovered_devices = list(discovery._discovered.keys())
-        _LOGGER.debug("Currently discovered devices: %s", discovered_devices)
-        
-        if device.serial in discovery._discovered:
-            discovered_ip = discovery._discovered[device.serial]
-            _LOGGER.debug("Device %s already discovered at %s, should trigger immediate callback", device.serial, discovered_ip)
-    
-    # Register the device with discovery
+    """Register for discovery and retry a previously cached address."""
     await hass.async_add_executor_job(
-        discovery.register_device, device, setup_entry
+        discovery.register_device, device, connection.discovered
     )
-    _LOGGER.debug("Registered device %s with discovery", device.serial)
-    
-    # Give discovery a moment to potentially call the setup callback
-    # In case the device was already discovered
-    await asyncio.sleep(0.5)
-    
-    # Check if the device was actually connected
-    if entry.entry_id not in hass.data[DOMAIN][DATA_DEVICES]:
-        # Check if we have a cached IP for this device
-        device_ips = hass.data[DOMAIN].get("device_ips", {})
-        if device.serial in device_ips:
-            cached_ip = device_ips[device.serial]
-            _LOGGER.debug("Found cached IP %s for device %s, attempting connection", cached_ip, device.serial)
-            try:
-                # Call setup_entry directly with the cached IP
-                result = await hass.async_add_executor_job(
-                    partial(setup_entry, cached_ip, is_discovery=True)
-                )
-                if result:
-                    _LOGGER.debug("Successfully connected device %s via cached IP", device.serial)
-                else:
-                    _LOGGER.warning("Failed to connect device %s via cached IP", device.serial)
-            except Exception as e:
-                _LOGGER.error("Error attempting cached IP connection for device %s: %s", device.serial, e)
-        else:
-            # Check if we have preserved discovered data as fallback
-            preserved_discovered = hass.data[DOMAIN].get("preserved_discovered", {})
-            if device.serial in preserved_discovered:
-                discovered_ip = preserved_discovered[device.serial]
-                _LOGGER.debug("Found device %s at IP %s in preserved discovery data, attempting connection", device.serial, discovered_ip)
-                try:
-                    # Call setup_entry directly with the preserved IP
-                    result = await hass.async_add_executor_job(
-                        partial(setup_entry, discovered_ip, is_discovery=True)
-                    )
-                    if result:
-                        _LOGGER.debug("Successfully connected device %s via preserved discovery IP", device.serial)
-                    else:
-                        _LOGGER.warning("Failed to connect device %s via preserved discovery IP", device.serial)
-                except Exception as e:
-                    _LOGGER.error("Error attempting preserved discovery connection for device %s: %s", device.serial, e)
-            else:
-                _LOGGER.info("Device %s will connect when discovered by the discovery service", device.serial)
-                # For discovery-based devices, this is normal - they connect when discovered
-                # Don't treat this as an error, the device will connect when found
+    with discovery._lock:
+        discovered = device.serial in discovery._discovered
+    if not discovered and not connection.has_address:
+        host = hass.data[DOMAIN].get("device_ips", {}).get(device.serial)
+        if host is not None:
+            connection.discovered(host)
