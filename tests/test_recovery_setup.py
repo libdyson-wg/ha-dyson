@@ -12,6 +12,77 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 
+@pytest.mark.parametrize(
+    ("submitted", "expected"), [(" 192.0.2.10 ", "192.0.2.10"), ("", None)]
+)
+def test_reconfigure_preserves_entry_and_changes_host(monkeypatch, submitted, expected):
+    pytest.importorskip("libdyson")
+    pytest.importorskip("voluptuous")
+
+    def module(name, **attributes):
+        result = ModuleType(name)
+        result.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, result)
+        return result
+
+    class ConfigFlow:
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__()
+
+    config_entries = module(
+        "homeassistant.config_entries", ConfigFlow=ConfigFlow, CONN_CLASS_LOCAL_PUSH="local"
+    )
+    module("homeassistant", config_entries=config_entries)
+    module("homeassistant.components")
+    module("homeassistant.components.zeroconf", async_get_instance=AsyncMock())
+    module(
+        "homeassistant.const",
+        CONF_HOST="host", CONF_NAME="name", CONF_EMAIL="email",
+        CONF_PASSWORD="password", CONF_USERNAME="username",
+    )
+    module("homeassistant.exceptions", HomeAssistantError=type("HAError", (Exception,), {}))
+
+    path = Path(__file__).parents[1] / "custom_components" / "dyson_local"
+    module("dyson_flow_test", __path__=[str(path)])
+    module("dyson_flow_test.cloud", __path__=[str(path / "cloud")])
+    flow_module = importlib.import_module("dyson_flow_test.config_flow")
+    flow = flow_module.DysonLocalConfigFlow()
+    flow.context = {}
+    original = {
+        "serial": "serial", "credential": "credential",
+        "device_type": "455", "host": "192.0.2.1",
+    }
+    entry = SimpleNamespace(title="Test Dyson", data=original.copy())
+    flow._get_reconfigure_entry = Mock(return_value=entry)
+    flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
+    flow.async_update_reload_and_abort = Mock(return_value={"type": "abort"})
+
+    form = asyncio.run(flow.async_step_reconfigure())
+    assert form["data_schema"]({}) == {"host": "192.0.2.1"}
+    assert flow.context["title_placeholders"] == {"name": "Test Dyson", "serial": "serial"}
+    invalid = asyncio.run(flow.async_step_reconfigure({"host": "192.0.2.999"}))
+    assert invalid["errors"] == {"base": "invalid_host"}
+    assert invalid["data_schema"]({}) == {"host": "192.0.2.999"}
+    flow.async_update_reload_and_abort.assert_not_called()
+    assert asyncio.run(flow.async_step_reconfigure({"host": submitted})) == {"type": "abort"}
+    flow.async_update_reload_and_abort.assert_called_once_with(
+        entry, data_updates={"host": expected}
+    )
+    assert entry.data == original
+
+    flow.async_update_reload_and_abort.reset_mock()
+    entry.data = {**original, "host": "dyson.local"}
+    asyncio.run(flow.async_step_reconfigure({"host": "dyson.local"}))
+    flow.async_update_reload_and_abort.assert_called_once_with(
+        entry, data_updates={"host": "dyson.local"}
+    )
+
+    entry.data = {"region": "US"}
+    flow.async_abort = Mock(return_value={"reason": "not_a_device"})
+    assert asyncio.run(flow.async_step_reconfigure()) == {"reason": "not_a_device"}
+    flow.async_abort.assert_called_once_with(reason="not_a_device")
+
+
 @pytest.mark.parametrize("discovered", [False, True])
 @pytest.mark.parametrize("is_fan", [False, True])
 def test_discovery_retry_and_unload(monkeypatch, discovered, is_fan):
@@ -97,7 +168,7 @@ def test_discovery_retry_and_unload(monkeypatch, discovered, is_fan):
             def connect(self, host):
                 self.attempts += 1
                 self.hosts.append(host)
-                if self.attempts == 1:
+                if self.attempts in (1, 3):
                     raise integration.DysonException("unavailable")
                 self.is_connected = True
 
@@ -129,10 +200,9 @@ def test_discovery_retry_and_unload(monkeypatch, discovered, is_fan):
                 self.stopped = True
 
             def register_device(self, device, callback):
+                self._registered[device.serial] = callback
                 if discovered:
                     callback("192.0.2.1")
-                else:
-                    self._registered[device.serial] = callback
 
         device = Device()
         discovery = Discovery()
@@ -140,7 +210,7 @@ def test_discovery_retry_and_unload(monkeypatch, discovered, is_fan):
         monkeypatch.setattr(
             integration, "Dyson360Eye", type("Eye", (), {}) if is_fan else Device
         )
-        monkeypatch.setattr(integration, "DysonDiscovery", lambda: discovery)
+        monkeypatch.setattr(integration, "UpdatingDysonDiscovery", lambda: discovery)
         monkeypatch.setattr(integration, "_async_get_platforms", lambda _device: ["fan"])
         entry = SimpleNamespace(
             entry_id="test-entry",
@@ -200,6 +270,16 @@ def test_discovery_retry_and_unload(monkeypatch, discovered, is_fan):
                 coordinator.last_update_success = True
                 device.humidity = "OFF"
                 assert not humidity.available
+
+            discovery._registered[device.serial]("192.0.2.3")
+            for _ in range(100):
+                if device.attempts >= 4 and device.is_connected:
+                    break
+                await asyncio.sleep(0.01)
+            assert device.hosts[-2:] == ["192.0.2.3", "192.0.2.3"]
+            assert device.is_connected
+            assert config_entries.async_forward_entry_setups.await_count == 1
+            assert len(device.listeners) == 1
 
         assert await integration.async_unload_entry(hass, entry)
         assert not device.listeners

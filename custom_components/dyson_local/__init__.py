@@ -16,6 +16,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .cloud.const import CONF_AUTH, CONF_REGION, DATA_ACCOUNT, DATA_DEVICES
 from .connection import DiscoveredConnection, ReconnectRefresh
+from .discovery import UpdatingDysonDiscovery
 from .const import (
     CONF_CREDENTIAL,
     CONF_DEVICE_TYPE,
@@ -38,7 +39,6 @@ from libdyson import (
     get_device,
 )
 from libdyson.cloud import DysonAccount, DysonAccountCN
-from libdyson.discovery import DysonDiscovery
 from libdyson.dyson_device import DysonDevice
 from libdyson.exceptions import (
     DysonException,
@@ -173,10 +173,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     def setup_entry(host: str, is_discovery: bool = True) -> bool:
         _LOGGER.debug("setup_entry called for device %s at %s (discovery: %s)", device.serial, host, is_discovery)
+        already_set_up = is_discovery and entry.entry_id in hass.data[DOMAIN][DATA_DEVICES]
         
         # Check if device is already connected and disconnect if necessary
         try:
-            if hasattr(device, 'is_connected') and device.is_connected:
+            if already_set_up or (hasattr(device, 'is_connected') and device.is_connected):
                 _LOGGER.debug("Device %s already connected, disconnecting first", device.serial)
                 device.disconnect()
         except Exception as e:
@@ -206,7 +207,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ConfigEntryNotReady from e
 
         if is_discovery and connection is not None and connection.stopping:
-            device.disconnect()
+            if not already_set_up:
+                device.disconnect()
+            return True
+
+        if already_set_up:
             return True
         
         # Store device and coordinator data
@@ -261,7 +266,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN][DATA_CONNECTIONS][entry.entry_id] = connection
         discovery = hass.data[DOMAIN][DATA_DISCOVERY]
         if discovery is None:
-            discovery = DysonDiscovery()
+            discovery = UpdatingDysonDiscovery()
             hass.data[DOMAIN][DATA_DISCOVERY] = discovery
             _LOGGER.debug("Starting dyson discovery")
             discovery.start_discovery(await async_get_instance(hass))
@@ -599,7 +604,7 @@ class DysonEntity(Entity):
         }
 
 async def _async_register_device_with_discovery(
-    hass: HomeAssistant, discovery: DysonDiscovery, device: DysonDevice,
+    hass: HomeAssistant, discovery: UpdatingDysonDiscovery, device: DysonDevice,
     connection: DiscoveredConnection,
 ) -> None:
     """Register for discovery and retry a previously cached address."""

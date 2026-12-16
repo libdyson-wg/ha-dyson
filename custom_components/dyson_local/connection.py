@@ -27,7 +27,7 @@ class DiscoveredConnection:
             return
         changed = self._host != host
         self._host = host
-        if self._task is None:
+        if self._task is None or (self._task.done() and changed):
             self._task = self._loop.create_task(self._run())
             self._task.add_done_callback(self._finished)
         elif changed and not self._task.done():
@@ -45,7 +45,9 @@ class DiscoveredConnection:
             host = self._host
             self._wake.clear()
             if await self._connect(host):
-                return
+                if self._host == host or self._stopping:
+                    return
+                continue
             if self._stopping:
                 return
             try:

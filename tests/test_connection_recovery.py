@@ -4,7 +4,9 @@ import asyncio
 import importlib.util
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock
+import socket
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -12,6 +14,50 @@ path = Path(__file__).parents[1] / "custom_components" / "dyson_local" / "connec
 spec = importlib.util.spec_from_file_location("dyson_recovery", path)
 connection_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(connection_module)
+
+
+def test_discovery_updates_registered_devices_and_keeps_shared_zeroconf(monkeypatch, caplog):
+    pytest.importorskip("libdyson")
+    path = Path(__file__).parents[1] / "custom_components" / "dyson_local" / "discovery.py"
+    spec = importlib.util.spec_from_file_location("dyson_discovery_test", path)
+    discovery_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(discovery_module)
+
+    browser = Mock()
+    browser_factory = Mock(return_value=browser)
+    monkeypatch.setattr(discovery_module, "ServiceBrowser", browser_factory)
+    zeroconf = Mock()
+    discovery = discovery_module.UpdatingDysonDiscovery()
+    discovery.start_discovery(zeroconf)
+    listener = browser_factory.call_args.args[2]
+    device = SimpleNamespace(serial="test-serial")
+    callback = Mock()
+    discovery.register_device(device, callback)
+    service_type = discovery_module.TYPE_DYSON_FAN
+    name = "455_test-serial._dyson_mqtt._tcp.local."
+
+    zeroconf.get_service_info.return_value = None
+    listener.add_service(zeroconf, service_type, name)
+    assert "Unable to resolve" in caplog.text
+    callback.assert_not_called()
+
+    zeroconf.get_service_info.return_value = SimpleNamespace(
+        type=service_type, name=name, addresses=[socket.inet_aton("192.0.2.1")]
+    )
+    listener.update_service(zeroconf, service_type, name)
+    zeroconf.get_service_info.return_value.addresses = [socket.inet_aton("192.0.2.2")]
+    listener.update_service(zeroconf, service_type, name)
+    listener.update_service(zeroconf, service_type, name)
+    assert [call.args[0] for call in callback.call_args_list] == [
+        "192.0.2.1", "192.0.2.2"
+    ]
+
+    second_callback = Mock()
+    discovery.register_device(device, second_callback)
+    second_callback.assert_called_once_with("192.0.2.2")
+    discovery.stop_discovery()
+    browser.cancel.assert_called_once()
+    zeroconf.close.assert_not_called()
 
 
 def test_retry_uses_new_discovered_address_and_stops_on_close(monkeypatch):
@@ -72,6 +118,38 @@ def test_close_waits_for_inflight_connection():
         assert connection.stopping and not closing.done()
         finish.set()
         await closing
+
+    asyncio.run(run())
+
+
+def test_new_address_during_successful_connection_is_not_lost():
+    async def run():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def connect(host):
+            if host == "192.0.2.1":
+                started.set()
+                await finish.wait()
+            return True
+
+        connect_mock = AsyncMock(side_effect=connect)
+        connection = connection_module.DiscoveredConnection(
+            asyncio.get_running_loop(), connect_mock
+        )
+        connection.discovered("192.0.2.1")
+        await started.wait()
+        connection.discovered("192.0.2.2")
+        await asyncio.sleep(0)
+        finish.set()
+        for _ in range(100):
+            if connect_mock.await_count == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert [call.args[0] for call in connect_mock.await_args_list] == [
+            "192.0.2.1", "192.0.2.2"
+        ]
+        await connection.close()
 
     asyncio.run(run())
 
