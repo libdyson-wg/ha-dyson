@@ -166,9 +166,9 @@ class DysonFilterLifeSensorPercentage(DysonSensor):
     _attr_suggested_display_precision = 0
 
     @property
-    def native_value(self) -> float:
+    def native_value(self) -> int:
         """Return the state of the sensor calculated to a %."""
-        return (self._device.filter_life / 4300) * 100
+        return self._device.filter_life * 100 // 4300
 
 
 class DysonCarbonFilterLifeSensor(DysonSensor):
